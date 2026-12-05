@@ -1,12 +1,17 @@
 {
   "compilerOptions": {
     "target": "es2017",
-    "lib": ["es2017", "dom"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "lib": ["es2017"],
     "strict": true,
+    "noEmit": true,
     "typeRoots": [
       "./node_modules/@types",
       "./node_modules/@figma"
     ],
     "types": ["@figma/plugin-typings"]
-  }
+  },
+  "include": ["code.ts", "src/**/*.ts"],
+  "exclude": ["tests/**/*.ts", "node_modules"]
 }
