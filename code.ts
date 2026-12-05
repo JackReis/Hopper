@@ -1,182 +1,340 @@
 /// <reference types="@figma/plugin-typings" />
 
 /* ────────────────────────────────────────────────────────────────
-   Raised-Intersection  •  headless plugin
-   Works on Vectors *and* Lines, regardless of nesting
-   © 2025 – feel free to MIT this!
-──────────────────────────────────────────────────────────────── */
+   Hopper • Headless Figma & FigJam Plugin
+   True geometric line splitting with seamless cubic-Bézier hops
+   for LINE, single/multi-segment VECTOR polylines, and CONNECTORs.
+   ──────────────────────────────────────────────────────────────── */
 
-function run(): void {
-  /* ═════ helpers ══════════════════════════════════════════════ */
+import {
+  IDENTITY_TRANSFORM,
+  Matrix2x3,
+  PlannedNodeItem,
+  Point,
+  PolylineChain,
+  applyTransform,
+  assembleChainsToParentVectorPath,
+  buildConnectorPolyline,
+  extractLineSegment,
+  extractPolylineChainsFromVectorNetwork,
+  planMultiNodeCrossings,
+  resolveConnectorMagnetPoint
+} from "./src/geometry";
 
-  /** Convert Paint → “#rrggbb” */
-  const paintToHex = (paint: SolidPaint) => {
-    const { r, g, b } = paint.color;
-    return (
-      "#" +
-      [r, g, b]
-        .map(v => Math.round(v * 255).toString(16).padStart(2, "0"))
-        .join("")
-    );
-  };
+type SupportedStrokeNode = LineNode | VectorNode | ConnectorNode;
+type ContainerParent = BaseNode & ChildrenMixin;
 
-  /** Convert “#rrggbb” → RGB 0-1 */
-  const hexToRgb = (hex: string): RGB => {
-    const n = parseInt(hex.replace(/^#/, ""), 16);
-    return {
-      r: ((n >> 16) & 0xff) / 255,
-      g: ((n >> 8) & 0xff) / 255,
-      b: (n & 0xff) / 255
-    };
-  };
-
-    /* ── matrix utils ─────────────────────────────── */
-  type Mat = Transform;          // 2×3 matrix alias
-
-  const apply = (m: Mat, p: Vector): Vector => ({
-    x: m[0][0] * p.x + m[0][1] * p.y + m[0][2],
-    y: m[1][0] * p.x + m[1][1] * p.y + m[1][2],
-  });
-
-  /** Local-geometry pt → page pt (honours vectorTransform) */
-  const toAbsolute = (node: SceneNode, p: Vector): Vector => {
-    const vt = (node as unknown as { vectorTransform?: Mat }).vectorTransform
-      ?? [[1, 0, 0], [0, 1, 0]];            // identity if undefined
-    return apply(node.absoluteTransform, apply(vt, p));
-  };
-
-  // /** Local pt → absolute (page) pt */
-  // const toAbsolute = (node: SceneNode, pt: Vector): Vector => {
-  //   const m = node.absoluteTransform;
-  //   return {
-  //     x: m[0][0] * pt.x + m[0][1] * pt.y + m[0][2],
-  //     y: m[1][0] * pt.x + m[1][1] * pt.y + m[1][2]
-  //   };
-  // };
-
-  /** Magnitude + unit direction */
-  const dirLen = (p1: Vector, p2: Vector) => {
-    const dx = p2.x - p1.x,
-      dy = p2.y - p1.y;
-    const len = Math.hypot(dx, dy);
-    return { dir: { x: dx / len, y: dy / len }, len };
-  };
-
-  /** Intersection of two infinite lines p+tv and q+sw */
-  const intersect = (p: Vector, v: Vector, q: Vector, w: Vector) => {
-    const denom = v.x * w.y - v.y * w.x;
-    if (Math.abs(denom) < 1e-4) return null; // parallel
-    const t = ((q.x - p.x) * w.y - (q.y - p.y) * w.x) / denom;
-    return { x: p.x + t * v.x, y: p.y + t * v.y };
-  };
-
-  /** Build an upward-bulging semicircle using 2 cubic Béziers */
-  const makeArc = (
-    center: Vector,
-    radius: number,
-    stroke: SolidPaint,
-    weight: number,
-    rotationDeg: number
-  ) => {
-    const k = 0.5522847498; // circle constant (4*(√2-1)/3)
-
-    const d = [
-      `M ${-radius} 0`,
-      `C ${-radius} ${-k * radius} ${-k * radius} ${-radius} 0 ${-radius}`,
-      `C ${k * radius} ${-radius} ${radius} ${-k * radius} ${radius} 0`
-    ].join(" ");
-
-    const v = figma.createVector();
-    v.vectorPaths = [{ windingRule: "NONZERO", data: d }];
-    v.strokes = [stroke];
-    v.strokeCap = "ROUND";
-    v.strokeWeight = weight;
-    // Node’s own geometry spans from –r…+r horizontally and –r…0 vertically,
-    // so its top-left corner is (center.x − r, center.y − r).
-    v.x = center.x - radius;
-    v.y = center.y - radius;
-    v.rotation = rotationDeg;
-
-    return v;
-  };
-
-  const isHorizontal = (v: Vector) => Math.abs(v.x) >= Math.abs(v.y);
-
-  /** Recursively collect single-segment vectors/lines inside any selection */
-  function collectLines(nodes: readonly SceneNode[]): (VectorNode | LineNode)[] {
-    const found: (VectorNode | LineNode)[] = [];
-    for (const n of nodes) {
-      if (n.type === "VECTOR") {
-        if (n.vectorNetwork.segments.length === 1) found.push(n);
-      } else if (n.type === "LINE") {
-        found.push(n);
-      } else if ("children" in n) {
-        found.push(...collectLines(n.children));
+function collectStrokeNodes(nodes: readonly SceneNode[]): SupportedStrokeNode[] {
+  const found: SupportedStrokeNode[] = [];
+  for (const node of nodes) {
+    if (node.type === "LINE" || node.type === "CONNECTOR") {
+      found.push(node);
+    } else if (node.type === "VECTOR") {
+      if (node.vectorNetwork.segments.length >= 1) {
+        found.push(node);
       }
+    } else if ("children" in node) {
+      found.push(...collectStrokeNodes(node.children));
     }
-    return found;
+  }
+  return found;
+}
+
+function getOptionalVectorTransform(node: SceneNode): Matrix2x3 | undefined {
+  const candidate = (node as unknown as { vectorTransform?: Matrix2x3 }).vectorTransform;
+  return candidate;
+}
+
+/**
+ * Return the coordinate-space container parent's absoluteTransform.
+ * Per Figma Plugin API, a child's relativeTransform/x/y is relative to its
+ * nearest container ancestor (PAGE, FRAME, COMPONENT, INSTANCE, SECTION),
+ * NOT an intermediate GROUP or BOOLEAN_OPERATION.
+ */
+function getCoordinateContainerAbsoluteTransform(node: SceneNode): Matrix2x3 {
+  let cursor: BaseNode | null = node.parent;
+  while (cursor && (cursor.type === "GROUP" || cursor.type === "BOOLEAN_OPERATION")) {
+    cursor = cursor.parent;
+  }
+  if (cursor && "absoluteTransform" in cursor) {
+    return cursor.absoluteTransform as Matrix2x3;
+  }
+  return IDENTITY_TRANSFORM;
+}
+
+function getAbsoluteBoundingBox(node: BaseNode): Rect | null {
+  if ("absoluteBoundingBox" in node) {
+    return node.absoluteBoundingBox;
+  }
+  return null;
+}
+
+async function resolveConnectorEndpointPoint(
+  endpoint: ConnectorEndpoint,
+  otherHint?: Point
+): Promise<{ point: Point; magnet?: string } | null> {
+  if ("position" in endpoint && !("endpointNodeId" in endpoint)) {
+    return { point: { x: endpoint.position.x, y: endpoint.position.y } };
   }
 
-  /* ═════ main flow ═════════════════════════════════════════════ */
+  if ("endpointNodeId" in endpoint) {
+    const target = await figma.getNodeByIdAsync(endpoint.endpointNodeId);
+    if (!target) {
+      return null;
+    }
 
-  const lines = collectLines(figma.currentPage.selection);
+    if ("position" in endpoint) {
+      if ("absoluteTransform" in target && "width" in target && "height" in target) {
+        const pt = applyTransform(target.absoluteTransform as Matrix2x3, {
+          x: endpoint.position.x * target.width,
+          y: endpoint.position.y * target.height
+        });
+        return { point: pt };
+      }
+      const box = getAbsoluteBoundingBox(target);
+      if (box) {
+        return {
+          point: {
+            x: box.x + endpoint.position.x * box.width,
+            y: box.y + endpoint.position.y * box.height
+          }
+        };
+      }
+      return null;
+    }
 
-  if (lines.length !== 2) {
-    figma.notify("Select exactly two straight vector strokes 🙏");
+    const box = getAbsoluteBoundingBox(target);
+    if (box) {
+      return {
+        point: resolveConnectorMagnetPoint(box, endpoint.magnet, otherHint),
+        magnet: endpoint.magnet
+      };
+    }
+  }
+
+  return null;
+}
+
+async function extractNodeChains(node: SupportedStrokeNode): Promise<PolylineChain[]> {
+  const abs = node.absoluteTransform as Matrix2x3;
+  const vt = getOptionalVectorTransform(node);
+
+  if (node.type === "LINE") {
+    const seg = extractLineSegment(node.width, abs, vt);
+    return [{ pieces: [{ kind: "line", start: seg.start, end: seg.end }], closed: false }];
+  }
+
+  if (node.type === "VECTOR") {
+    const net = node.vectorNetwork;
+    return extractPolylineChainsFromVectorNetwork(net.vertices, net.segments, abs, vt);
+  }
+
+  // FigJam CONNECTOR
+  const startFirstPass = await resolveConnectorEndpointPoint(node.connectorStart);
+  const endResolved = await resolveConnectorEndpointPoint(
+    node.connectorEnd,
+    startFirstPass?.point
+  );
+  const startResolved = await resolveConnectorEndpointPoint(
+    node.connectorStart,
+    endResolved?.point
+  );
+
+  if (!startResolved || !endResolved) {
+    return [];
+  }
+
+  const chain = buildConnectorPolyline(
+    startResolved.point,
+    endResolved.point,
+    node.connectorLineType,
+    startResolved.magnet
+  );
+  return chain ? [chain] : [];
+}
+
+function getStrokeWeight(node: SupportedStrokeNode): number {
+  return typeof node.strokeWeight === "number" && node.strokeWeight > 0
+    ? node.strokeWeight
+    : 2;
+}
+
+function mapConnectorCapToStrokeCap(cap: ConnectorStrokeCap): StrokeCap {
+  switch (cap) {
+    case "ARROW_LINES":
+      return "ARROW_LINES";
+    case "ARROW_EQUILATERAL":
+      return "ARROW_EQUILATERAL";
+    case "DIAMOND_FILLED":
+      return "DIAMOND_FILLED";
+    case "TRIANGLE_FILLED":
+      return "TRIANGLE_FILLED";
+    case "CIRCLE_FILLED":
+      return "CIRCLE_FILLED";
+    default:
+      return "NONE";
+  }
+}
+
+function copyStrokeStyling(source: SupportedStrokeNode, target: VectorNode): void {
+  const paints = source.strokes.length > 0
+    ? source.strokes.map((p) => ({ ...p }))
+    : [{ type: "SOLID" as const, color: { r: 0, g: 0, b: 0 } }];
+
+  target.name = source.name;
+  target.fills = [];
+  target.strokes = paints;
+  target.strokeWeight = getStrokeWeight(source);
+  target.opacity = source.opacity;
+  target.blendMode = source.blendMode;
+  target.dashPattern = [...source.dashPattern];
+  target.visible = source.visible;
+
+  if ("strokeAlign" in source) {
+    target.strokeAlign = source.strokeAlign;
+  }
+
+  if ("strokeJoin" in source && source.strokeJoin !== figma.mixed) {
+    target.strokeJoin = source.strokeJoin;
+  }
+
+  if ("strokeCap" in source && source.strokeCap !== figma.mixed) {
+    target.strokeCap = source.strokeCap;
+  } else if (source.type === "CONNECTOR") {
+    if (source.connectorStartStrokeCap === source.connectorEndStrokeCap) {
+      target.strokeCap = mapConnectorCapToStrokeCap(source.connectorStartStrokeCap);
+    } else {
+      target.strokeCap = "NONE";
+    }
+  }
+}
+
+function hasChildrenMixin(parent: BaseNode | null): parent is ContainerParent {
+  return parent !== null && "children" in parent && "insertChild" in parent;
+}
+
+async function run(): Promise<void> {
+  const originalSelection = [...figma.currentPage.selection];
+  const nodes = collectStrokeNodes(originalSelection);
+
+  if (nodes.length < 2) {
+    figma.notify("Select at least two crossing lines, vectors, or connectors");
     figma.closePlugin();
     return;
   }
 
-  /* Extract absolute endpoints for each line / vector */
-  const endpoints: [Vector, Vector][] = lines.map(line => {
-    if (line.type === "VECTOR") {
-      const v = line.vectorNetwork.vertices;
-      return [
-        toAbsolute(line, { x: v[0].x, y: v[0].y }),
-        toAbsolute(line, { x: v[1].x, y: v[1].y })
-      ];
-    } else { // LINE node
-      // Geometry for a Line is the segment (0,0) → (1,0) in local space.
-      return [
-        toAbsolute(line, { x: 0, y: 0 }),
-        toAbsolute(line, { x: 1, y: 0 })
-      ];
-    }
-  });
+  const items: PlannedNodeItem[] = [];
+  for (const node of nodes) {
+    const chains = await extractNodeChains(node);
+    const weight = getStrokeWeight(node);
+    const radius = weight * 2;
+    items.push({ id: node.id, chains, radius });
+  }
 
-  const [p1, p2] = endpoints[0];
-  const [q1, q2] = endpoints[1];
-
-  const { dir: vDir } = dirLen(p1, p2);
-  const { dir: wDir } = dirLen(q1, q2);
-
-  const ip = intersect(p1, vDir, q1, wDir);
-  if (!ip) {
-    figma.notify("Those two lines don’t intersect 🤷‍♂️");
+  const plan = planMultiNodeCrossings(items);
+  if (plan.totalCrossings === 0) {
+    figma.notify("No crossing intersections found between the selected strokes");
     figma.closePlugin();
     return;
   }
 
-  /* Decide which stroke “jumps” */
-  const jumper = isHorizontal(vDir) ? lines[0] : lines[1];
-  const jumperStroke =
-    (jumper.strokes?.[0] as SolidPaint) ??
-    ({
-      type: "SOLID",
-      color: { r: 1, g: 0, b: 0 }
-    } as SolidPaint);
-  const weight =
-    typeof jumper.strokeWeight === "number" ? jumper.strokeWeight : 2;
-  const radius = weight * 2;
+  let totalHopsCreated = 0;
+  const replacements = new Map<string, VectorNode>();
 
-  const jumperDir = isHorizontal(vDir) ? vDir : wDir;
-  const rotation = (Math.atan2(jumperDir.y, jumperDir.x) * 180) / Math.PI;
+  for (const [itemIdx, crossingsMap] of plan.crossingsByItem.entries()) {
+    const jumper = nodes[itemIdx];
+    const item = items[itemIdx];
+    const parent = jumper.parent;
+    if (!hasChildrenMixin(parent)) {
+      continue;
+    }
 
-  const arc = makeArc(ip, radius, jumperStroke, weight, rotation);
+    const parentAbs = getCoordinateContainerAbsoluteTransform(jumper);
+    const assembled = assembleChainsToParentVectorPath(
+      item.chains,
+      crossingsMap,
+      item.radius,
+      parentAbs
+    );
+    if (!assembled) {
+      continue;
+    }
 
-  figma.currentPage.appendChild(arc);
-  figma.notify("✨ Jump-over added!");
+    const childIndex = parent.children.indexOf(jumper);
+    if (childIndex < 0) {
+      continue;
+    }
+
+    try {
+      const replacement = figma.createVector();
+      replacement.vectorPaths = [{ windingRule: "NONE", data: assembled.data }];
+      copyStrokeStyling(jumper, replacement);
+
+      // Insert into the exact parent at the exact child index
+      parent.insertChild(childIndex, replacement);
+
+      if (
+        "layoutPositioning" in jumper &&
+        "layoutMode" in parent &&
+        parent.layoutMode !== "NONE" &&
+        jumper.layoutPositioning === "ABSOLUTE"
+      ) {
+        replacement.layoutPositioning = "ABSOLUTE";
+      }
+
+      // Position directly in container-parent space with rotation=0
+      replacement.rotation = 0;
+      replacement.x = assembled.origin.x;
+      replacement.y = assembled.origin.y;
+
+      // Sub-pixel anchor verification against Figma's internal vertex normalization
+      const firstActual = replacement.vectorNetwork.vertices[0];
+      if (firstActual) {
+        const dx = assembled.firstVertexParent.x - (replacement.x + firstActual.x);
+        const dy = assembled.firstVertexParent.y - (replacement.y + firstActual.y);
+        if (Math.hypot(dx, dy) > 1e-4) {
+          replacement.x += dx;
+          replacement.y += dy;
+        }
+      }
+
+      jumper.remove();
+      replacements.set(jumper.id, replacement);
+      totalHopsCreated += assembled.hopCount;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      figma.notify(`Could not create hop vector: ${message}`, { error: true });
+      figma.closePlugin();
+      return;
+    }
+  }
+
+  if (totalHopsCreated === 0) {
+    figma.notify("Crossings were too close to segment endpoints to fit a hop arc");
+    figma.closePlugin();
+    return;
+  }
+
+  // Keep user selection cohesive by swapping replaced nodes for their new split vectors
+  const nextSelection: SceneNode[] = [];
+  for (const node of originalSelection) {
+    const replaced = replacements.get(node.id);
+    if (replaced) {
+      nextSelection.push(replaced);
+    } else if (!node.removed) {
+      nextSelection.push(node);
+    }
+  }
+  if (nextSelection.length > 0) {
+    figma.currentPage.selection = nextSelection;
+  }
+
+  figma.notify(
+    totalHopsCreated === 1
+      ? "Added 1 jump-over hop"
+      : `Added ${totalHopsCreated} jump-over hops`
+  );
   figma.closePlugin();
 }
 
-run(); // boot it
+void run();

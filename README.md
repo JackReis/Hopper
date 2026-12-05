@@ -2,18 +2,16 @@
 
 *Because nobody likes awkward line crashes.*
 
-> Adds an arc to allow representation of a 'raised intersection' where two straight vectors intersect (for now). Credit to Ian Latchmansingh for [wishing this into existence](https://medium.com/@usonesinbetween/the-user-experience-circuit-8c373ea957b2).
+> Splits the jumping stroke at every crossing and inserts a seamless cubic-Bézier semicircle hop (`M`/`L`/`C`) directly in the node's parent space. Works on `LINE` nodes, single- and multi-segment `VECTOR` polylines, and FigJam `CONNECTOR`s (including nested/rotated frames and multi-hop lines). Credit to Ian Latchmansingh for [wishing this into existence](https://medium.com/@usonesinbetween/the-user-experience-circuit-8c373ea957b2).
 
 ⚜️
 
-## Known issues:
+## Development
 
-When used on actual LINE objects (not vector segments drawn with the pen tool) the arc ends up in a weird spot.
-
-## Speculative roadmap:
-
-- FigJam, 
-- multi-segment lines, accept multi-line input?
+- `npm install` – install dev dependencies.
+- `npm test` – run unit tests for `src/geometry.ts`.
+- `npm run lint` – run ESLint + Figma plugin rules.
+- `npm run build` – typecheck (`tsc --noEmit`) and bundle `code.ts` into standalone `code.js`.
 
 BELOW THIS LINE everything is straight from Figma plugin instructions (easier to just install from [community page for the plugin](https://www.figma.com/community/plugin/1525183859635541717/hopper) ... but if you want to develop this further, please have at it.
 
